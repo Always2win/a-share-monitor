@@ -94,7 +94,7 @@ def fetch_realtime_quotes(symbols: list[str]) -> dict:
                     "high": high if high > 0 else (price if price > 0 else prev_close),
                     "low": low if low > 0 else (price if price > 0 else prev_close),
                     "pct": round(pct, 2),
-                    "time_str": parts[30],  # YYYYMMDDHHMMSS
+                    "time_str": parts[30],
                 }
             return result
         except Exception as e:
@@ -105,7 +105,6 @@ def fetch_realtime_quotes(symbols: list[str]) -> dict:
 
 def fetch_hist_closes(symbol: str, today_dash: str) -> list[float]:
     """拉取历史日线收盘价（剔除当日未收盘K线），腾讯主通道 + 东财备用"""
-    # 1. 腾讯财经日线
     try:
         url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,20,qfq"
         resp = requests.get(url, headers=HEADERS, timeout=10)
@@ -117,7 +116,6 @@ def fetch_hist_closes(symbol: str, today_dash: str) -> list[float]:
     except Exception as e:
         print(f"[腾讯K线异常] {symbol}: {e}")
 
-    # 2. 东方财富备用通道
     try:
         secid = f"1.{symbol[2:]}" if symbol.startswith("sh") else f"0.{symbol[2:]}"
         url = (
@@ -151,7 +149,6 @@ def calc_5d_return(hist_closes: list[float], cur_price: float):
 
 
 def is_trading_day(quotes: dict, today_compact: str) -> bool:
-    """通过核心标的实时时间戳确认今日是否为A股真实交易日（自动绕过法定节假日）"""
     for sym in ("sh000001", "sh600584", "sz159915"):
         q = quotes.get(sym)
         if q and str(q.get("time_str", "")).startswith(today_compact):
@@ -222,7 +219,7 @@ def build_premarket_card(cfg: dict, quotes: dict, hist_map: dict, is_test: bool 
         f"**账户快照**：总资产约 **{snap['total_assets']:,.2f} 元**｜老股 {snap['stock_mv']:,.0f}｜ETF {snap['etf_mv']:,.0f}｜现金 {snap['total_cash']:,.0f}（子弹 {snap['bullet_cash']:,.0f}）",
         f"**政策底安全垫**：上证 {macro['sh_p']:.1f}（距3470 **{macro['sh_dist']:+.2f}%**）｜创业板 {macro['cyb_p']:.1f}（距2190 **{macro['cyb_dist']:+.2f}%**）",
         "---",
-        "**🎯 今日双 ETF 回调低吸参考价（盘中触及且拐头+0.3%自动报警）**：",
+        "**🎯 今日双 ETF 回调低吸参考价（触及且拐头+0.3%自动报警）**：",
     ]
 
     for sym, info in cfg.get("etfs", {}).items():
@@ -238,7 +235,7 @@ def build_premarket_card(cfg: dict, quotes: dict, hist_map: dict, is_test: bool 
         )
 
     lines.append("---")
-    lines.append("**🛡️ 今日老股冲高减仓 / 破位防守价**：")
+    lines.append("**🛡️ 今日老股移动防守线（只卖走弱破位，上涨不卖飞，单日最多卖1笔）**：")
     for sym, info in cfg.get("legacy_stocks", {}).items():
         shares = int(info.get("shares", 0))
         if shares <= 0 or sym not in quotes:
@@ -250,18 +247,12 @@ def build_premarket_card(cfg: dict, quotes: dict, hist_map: dict, is_test: bool 
         ma_n = 10 if info.get("special_protect") else 5
         ma_val = calc_dynamic_ma(hist_map.get(sym, []), q["price"], ma_n)
         ma_str = f"MA{ma_n}={ma_val:.2f}" if ma_val else f"MA{ma_n}=--"
-        if info.get("group") == "A":
-            surge_p = q["prev_close"] * 1.07
-            lines.append(
-                f"- **{info['name']}**({shares}股)：冲高减价 **{surge_p:.2f}**｜防守价 **{stop_p:.2f}** & 破{ma_str}"
-            )
-        else:
-            tag = " [情绪宽阈值]" if info.get("special_protect") else ""
-            lines.append(
-                f"- **{info['name']}**({shares}股){tag}：防守价 **{stop_p:.2f}** & 破{ma_str}"
-            )
+        tag = " [情绪宽阈值]" if info.get("special_protect") else ""
+        lines.append(
+            f"- **{info['name']}**({shares}股){tag}：防守价 **{stop_p:.2f}** & 破{ma_str}"
+        )
 
-    title = "🧪 盯盘系统联调测试成功" if is_test else "🌅 盯盘｜今日作战价位卡"
+    title = "🧪 盯盘防卖飞版联调成功" if is_test else "🌅 盯盘｜今日作战价位卡（防卖飞版）"
     color = "green" if is_test else "blue"
     return title, lines, color
 
@@ -272,6 +263,7 @@ def run_intraday_checks(
     hist_map: dict,
     sent_alerts: set,
     etf_session_low: dict,
+    state: dict,
     webhook: str,
     now_hm: str,
 ):
@@ -321,71 +313,57 @@ def run_intraday_checks(
     if now_hm < "09:33":
         return
 
-    # === 引擎 1：老股「不猜顶、无痛退场」 ===
-    for sym, info in cfg.get("legacy_stocks", {}).items():
-        shares = int(info.get("shares", 0))
-        if shares <= 0 or sym not in quotes:
-            continue
-        q = quotes[sym]
-        price = q["price"]
-        pct = q["pct"]
-        day_high = max(q["high"], price)
-        peak = max(float(info.get("peak", 0.0)), day_high)
+    # === 引擎 1：老股「只卖转弱、不卖走强」（单日最多只推 1 笔卖出防倒光筹码） ===
+    if not state.get("sell_triggered_today", False):
+        candidates = []
+        for sym, info in cfg.get("legacy_stocks", {}).items():
+            shares = int(info.get("shares", 0))
+            if shares <= 0 or sym not in quotes or (sym, "trailing_stop") in sent_alerts:
+                continue
+            q = quotes[sym]
+            price = q["price"]
+            pct = q["pct"]
+            day_high = max(q["high"], price)
+            peak = max(float(info.get("peak", 0.0)), day_high)
 
-        # 信号 1A：A组冲高顺手减仓（涨>=7%，或冲高>=5%后回落>=3%）
-        if info.get("group") == "A" and (sym, "surge_trim") not in sent_alerts:
-            day_high_pct = (
-                (day_high - q["prev_close"]) / q["prev_close"] * 100.0
-                if q["prev_close"] > 0
-                else 0.0
-            )
-            intraday_pullback = (
-                (day_high - price) / day_high * 100.0 if day_high > 0 else 0.0
-            )
-            if pct >= 7.0 or (day_high_pct >= 5.0 and intraday_pullback >= 3.0):
-                sent_alerts.add((sym, "surge_trim"))
-                trim_n = int(info.get("trim_shares", 100))
-                reason = (
-                    f"盘中大涨 **{pct:+.2f}%**"
-                    if pct >= 7.0
-                    else f"冲高 +{day_high_pct:.2f}% 后回落 {intraday_pullback:.2f}%"
-                )
-                send_feishu_card(
-                    webhook,
-                    f"🟢 盯盘减仓信号｜{info['name']} 冲高顺手落袋",
-                    [
-                        f"**标的**：{info['name']}（{sym[2:]}）现价 **{price:.2f} 元**（{reason}）",
-                        f"**操作指令**：建议顺手卖出 **{trim_n} 股**（约回笼 **{trim_n * price:,.0f} 元**），留底仓继续跑，资金转入 ETF 子弹池。",
-                    ],
-                    color="orange",
-                )
-
-        # 信号 1B：移动防守止盈（高点回撤 + 破均线）
-        if (sym, "trailing_stop") not in sent_alerts:
             dd = ((peak - price) / peak * 100.0) if peak > 0 else 0.0
             if info.get("special_protect"):
                 dd_thresh, ma_n = 7.0, 10
             else:
                 dd_thresh = 3.5 if macro["yellow_alert"] else 5.0
                 ma_n = 5
+
             ma_val = calc_dynamic_ma(hist_map.get(sym, []), price, ma_n)
             if dd >= dd_thresh and ma_val is not None and price < ma_val:
-                sent_alerts.add((sym, "trailing_stop"))
-                if info.get("group") == "A":
-                    sell_n = max(100, (shares // 2 // 100) * 100)
-                    action = f"卖出一半剩余仓位（**{sell_n} 股**，约 {sell_n * price:,.0f} 元）"
-                else:
-                    action = f"清仓了结全部 **{shares} 股**（约 {shares * price:,.0f} 元）"
-                send_feishu_card(
-                    webhook,
-                    f"🟡 盯盘防守信号｜{info['name']} 破位止盈",
-                    [
-                        f"**标的**：{info['name']}（{sym[2:]}）现价 **{price:.2f} 元**（当日 {pct:+.2f}%）",
-                        f"**触发依据**：较反弹高点 {peak:.2f} 回撤 **-{dd:.2f}%**，且跌破 MA{ma_n}（{ma_val:.2f}）",
-                        f"**操作指令**：建议{action}，资金归入 ETF 子弹池。",
-                    ],
-                    color="orange",
-                )
+                # 优先处理回撤幅度更大的弱势票
+                candidates.append((dd, sym, info, q, peak, ma_n, ma_val))
+
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            dd, sym, info, q, peak, ma_n, ma_val = candidates[0]
+            price = q["price"]
+            pct = q["pct"]
+            shares = int(info.get("shares", 0))
+
+            sent_alerts.add((sym, "trailing_stop"))
+            state["sell_triggered_today"] = True
+
+            if info.get("group") == "A":
+                sell_n = max(100, (shares // 2 // 100) * 100)
+                action = f"卖出一半剩余仓位（**{sell_n} 股**，约 {sell_n * price:,.0f} 元）"
+            else:
+                action = f"清仓了结全部 **{shares} 股**（约 {shares * price:,.0f} 元）"
+
+            send_feishu_card(
+                webhook,
+                f"🟡 盯盘防守信号｜{info['name']} 破位止盈（今日唯一卖出额度）",
+                [
+                    f"**标的**：{info['name']}（{sym[2:]}）现价 **{price:.2f} 元**（当日 {pct:+.2f}%）",
+                    f"**触发依据**：较阶段高点 {peak:.2f} 回撤 **-{dd:.2f}%**，且跌破 MA{ma_n}（{ma_val:.2f}）",
+                    f"**操作指令**：建议{action}，资金归入 ETF 子弹池。（今日卖出额度已用完，其余走势未破位个股继续持有吃肉）",
+                ],
+                color="orange",
+            )
 
     # === 引擎 2：双 ETF「盘中回踩企稳低吸 + 成熟期网格/止损」 ===
     etf_items = []
@@ -397,7 +375,6 @@ def run_intraday_checks(
         target_mv = snap["total_assets"] * float(info.get("target_weight", 0.3))
         gap_ratio = ((target_mv - cur_mv) / target_mv) if target_mv > 0 else 0.0
         etf_items.append((gap_ratio, sym, info, q, cur_mv, target_mv))
-    # 按缺口比例从大到小排序
     etf_items.sort(key=lambda x: x[0], reverse=True)
 
     for rank, (gap_ratio, sym, info, q, cur_mv, target_mv) in enumerate(etf_items, 1):
@@ -408,7 +385,6 @@ def run_intraday_checks(
         rebound = ((price - low) / low * 100.0) if low > 0 else 0.0
         ma5 = calc_dynamic_ma(hist_map.get(sym, []), price, 5)
 
-        # 2A. 过渡期回调低吸（子弹>=5000、允许买入、09:40后、单日只推一次主买点）
         if (
             macro["allow_buy"]
             and snap["bullet_cash"] >= 5000.0
@@ -432,7 +408,7 @@ def run_intraday_checks(
                     color="green",
                 )
 
-        # 2B. 成熟期持仓风控（建仓后自动生效）
+        # 成熟期持仓风控
         shares = int(info.get("shares", 0))
         avg_cost = float(info.get("avg_cost", 0.0))
         if shares > 0 and avg_cost > 0:
@@ -461,16 +437,13 @@ def run_intraday_checks(
                     color="orange",
                 )
 
-            # 深跌网格补仓（动用防守网格池）
             if macro["allow_buy"] and snap["defense_cash"] >= 20000.0:
                 if dd_etf >= 14.0 and (sym, "grid_buy_2") not in sent_alerts:
                     sent_alerts.add((sym, "grid_buy_2"))
                     send_feishu_card(
                         webhook,
                         f"🧱 盯盘网格2档｜{info['name']} 深跌 -14%",
-                        [
-                            f"现价 **{price:.3f}**，建议动用防守池第2档资金补仓 **5,000 元**。"
-                        ],
+                        [f"现价 **{price:.3f}**，建议动用防守池第2档资金补仓 **5,000 元**。"],
                         color="green",
                     )
                 elif dd_etf >= 7.0 and (sym, "grid_buy_1") not in sent_alerts:
@@ -478,13 +451,10 @@ def run_intraday_checks(
                     send_feishu_card(
                         webhook,
                         f"🧱 盯盘网格1档｜{info['name']} 回调 -7%",
-                        [
-                            f"现价 **{price:.3f}**，建议动用防守池第1档资金补仓 **5,000 元**。"
-                        ],
+                        [f"现价 **{price:.3f}**，建议动用防守池第1档资金补仓 **5,000 元**。"],
                         color="green",
                     )
 
-        # 网格高抛落袋（+8%）
         grid_shares = int(info.get("grid_shares", 0))
         grid_cost = float(info.get("grid_cost", 0.0))
         if grid_shares > 0 and grid_cost > 0:
@@ -509,7 +479,6 @@ def send_routine_report(
     macro = evaluate_macro(quotes)
 
     if report_type == "midday":
-        # 找出离触发线最近的前2只老股
         ranked = []
         for sym, info in cfg.get("legacy_stocks", {}).items():
             if int(info.get("shares", 0)) <= 0 or sym not in quotes:
@@ -550,18 +519,18 @@ def send_routine_report(
                         f"🟠 **弱股同步置换**：{info['name']} 5日跑输双ETF超5%，可卖 **{trim_n} 股**并等额买入回调中的 ETF"
                     )
 
-        # 2. 防踏空兜底买点检查
-        if macro["allow_buy"] and snap["bullet_cash"] >= 15000.0:
+        # 2. 缩短防踏空接力周期（子弹>=10,000 且 ETF 处于 -1.5%~+1.5% 温和区间）
+        if macro["allow_buy"] and snap["bullet_cash"] >= 10000.0:
             for sym, info in cfg.get("etfs", {}).items():
                 q = quotes.get(sym)
-                if q and -1.0 <= q["pct"] <= 1.5:
+                if q and -1.5 <= q["pct"] <= 1.5:
                     actions.append(
-                        f"🟢 **防踏空小步试水**：子弹池已满 1.5 万且 {info['name']} 走势温和（{q['pct']:+.2f}%），若连续5日未等到回调可先打入 **5,000 元**底仓"
+                        f"🟢 **防踏空小步接力**：子弹池已满 1 万且 {info['name']} 走势温和（{q['pct']:+.2f}%），若连续2日未等到深调可先打入 **5,000 元**跟上趋势"
                     )
                     break
 
         if not actions:
-            actions.append("✅ **尾盘无新增强制操作**：保持现状，安心等待，14:45 记得做逆回购。")
+            actions.append("✅ **尾盘无新增强制操作**：强势持股继续让利润奔跑，14:45 记得做逆回购。")
 
         lines = [
             f"**估算总资产**：**{snap['total_assets']:,.2f} 元**（当日参考盈亏 **{snap['day_pnl']:+,.0f} 元**）",
@@ -616,32 +585,29 @@ def main():
     today_dash = now_bjt().strftime("%Y-%m-%d")
     today_compact = now_bjt().strftime("%Y%m%d")
 
-    # 拉取历史收盘价用于 MA5 / MA10 / 5日涨幅
     hist_map = {sym: fetch_hist_closes(sym, today_dash) for sym in all_symbols if sym not in POLICY_FLOORS}
 
-    # === 联调测试模式：立即拉一次行情并推飞书 ===
     if run_mode == "test":
         quotes = fetch_realtime_quotes(all_symbols)
         title, lines, color = build_premarket_card(cfg, quotes, hist_map, is_test=True)
         send_feishu_card(webhook, title, lines, color)
         return
 
-    # 周末直接退出
     if now_bjt().weekday() >= 5:
         print("周末休市，退出。")
         return
 
-    # 设定本场次运行结束时间
     end_hm = "11:32" if run_mode == "morning" else "15:02"
     sent_alerts = set()
     etf_session_low = {}
+    state = {"sell_triggered_today": False}
     premarket_sent = False
     midday_sent = False
     decision_sent = False
     repo_sent = False
     trading_confirmed = False
 
-    print(f"启动盯盘模式：{run_mode}，将持续运行至北京时间 {end_hm}")
+    print(f"启动盯盘模式（防卖飞版）：{run_mode}，将持续运行至北京时间 {end_hm}")
 
     while True:
         cur = now_bjt()
@@ -650,7 +616,6 @@ def main():
             print(f"到达收盘时间 {hm}，安全退出。")
             break
 
-        # 早盘等待到 09:15 后再拉行情；午盘等待到 12:59
         if run_mode == "morning" and hm < "09:15":
             time.sleep(20)
             continue
@@ -663,7 +628,6 @@ def main():
             time.sleep(30)
             continue
 
-        # 法定节假日自动静默退出校验
         if not trading_confirmed:
             if is_trading_day(quotes, today_compact):
                 trading_confirmed = True
@@ -676,20 +640,17 @@ def main():
                 time.sleep(30)
                 continue
 
-        # 09:15~09:35 盘前作战价位卡
         if run_mode == "morning" and not premarket_sent and "09:15" <= hm <= "09:35":
             title, lines, color = build_premarket_card(cfg, quotes, hist_map)
             send_feishu_card(webhook, title, lines, color)
             premarket_sent = True
 
-        # 交易时段内实时巡检
         in_session = ("09:30" <= hm <= "11:30") or ("13:00" <= hm <= "15:00")
         if in_session:
             run_intraday_checks(
-                cfg, quotes, hist_map, sent_alerts, etf_session_low, webhook, hm
+                cfg, quotes, hist_map, sent_alerts, etf_session_low, state, webhook, hm
             )
 
-        # 固定节点播报
         if run_mode == "morning" and not midday_sent and hm >= "11:25":
             send_routine_report("midday", cfg, quotes, hist_map, webhook)
             midday_sent = True
